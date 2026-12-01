@@ -96,13 +96,7 @@ impl Tree {
         }
     }
 
-    pub fn init(
-        &mut self,
-        options: &TeiOptions,
-        root_pos: &Position,
-        moves_to_search: &[Move],
-        moves_to_exclude: &HashSet<Move>,
-    ) {
+    pub fn init(&mut self, options: &TeiOptions, root_pos: &Position, root_moves: &[Move]) {
         self.value_policy = options.value_policy;
         self.reused_tree = true;
 
@@ -127,9 +121,6 @@ impl Tree {
 
             self.reused_tree = false;
         }
-
-        let mut root_moves = MoveList::new();
-        get_root_moves(&mut root_moves, root_pos, moves_to_search, moves_to_exclude);
 
         let policy_ctx = PolicyContext::new(root_pos);
         for child_idx in self.tree[self.active_half][0].children() {
@@ -395,7 +386,7 @@ impl Tree {
     }
 }
 
-fn get_root_moves(
+pub fn get_root_moves(
     moves: &mut MoveList,
     root_pos: &Position,
     moves_to_search: &[Move],

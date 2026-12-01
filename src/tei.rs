@@ -156,6 +156,7 @@ impl TeiHandler {
                 "go" => self.handle_go(args, start_time),
                 "stop" => self.handle_stop(),
                 "move" => self.handle_move(args),
+                "wait" => self.handle_wait(),
                 "d" => self.handle_d(),
                 "eval" => self.handle_eval(),
                 "raweval" => self.handle_raweval(),
@@ -214,6 +215,11 @@ impl TeiHandler {
     }
 
     fn handle_teinewgame(&mut self, args: &[&str]) {
+        if self.searcher.is_searching() {
+            eprintln!("Warning: Search running (received 'teinewgame')");
+            return;
+        }
+
         if args.is_empty() {
             println!("info string Missing size, assuming 6x6");
         } else {
@@ -235,6 +241,11 @@ impl TeiHandler {
     }
 
     fn handle_setoption(&mut self, args: &[&str]) {
+        if self.searcher.is_searching() {
+            eprintln!("Warning: Search running (received 'setoption')");
+            return;
+        }
+
         if args.len() < 2 || args[0] != "name" {
             eprintln!("Warning: Malformed setoption");
             return;
@@ -363,6 +374,11 @@ impl TeiHandler {
     }
 
     fn handle_position(&mut self, args: &[&str]) {
+        if self.searcher.is_searching() {
+            eprintln!("Warning: Search running (received 'position')");
+            return;
+        }
+
         if args.is_empty() {
             eprintln!("Warning: Missing position type");
             return;
@@ -429,6 +445,11 @@ impl TeiHandler {
     }
 
     fn handle_go(&mut self, args: &[&str], start_time: Instant) {
+        if self.searcher.is_searching() {
+            eprintln!("Warning: Search running (received 'go')");
+            return;
+        }
+
         let mut limits = Limits::new(start_time);
         let mut max_depth: Option<i32> = None;
 
@@ -606,7 +627,7 @@ impl TeiHandler {
     }
 
     fn handle_stop(&mut self) {
-        //self.searcher.stop();
+        self.searcher.stop();
     }
 
     fn handle_move(&mut self, args: &[&str]) {
@@ -626,6 +647,10 @@ impl TeiHandler {
             }
             Err(err) => eprintln!("Warning: Invalid move '{}': {:?}", args[0], err),
         }
+    }
+
+    fn handle_wait(&mut self) {
+        self.searcher.wait();
     }
 
     fn handle_d(&self) {
@@ -726,6 +751,7 @@ impl TeiHandler {
             let limits = Limits::new(start_time);
 
             searcher.start_search(&pos, &[], start_time, limits, depth, &[], &exclude, &options);
+            searcher.wait();
 
             total_time += start_time.elapsed().as_secs_f64();
             total_nodes += searcher.total_nodes();

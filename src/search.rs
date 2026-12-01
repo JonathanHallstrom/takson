@@ -3,16 +3,22 @@ use crate::limit::{Limits, SOFT_CHECK_INTERVAL};
 use crate::movegen::MoveList;
 use crate::position::{FlatCountOutcome, Position};
 use crate::search::node::{NodeIndex, NodeUpdateContext};
-use crate::search::tree::Tree;
+use crate::search::tree::get_root_moves;
 use crate::takmove::Move;
 use crate::tei::{TeiOptions, wdl_to_mu};
+use crate::thread::{SharedContext, ThreadData};
+use crate::util::command_channel::{Receiver, Sender, channel};
 use arrayvec::ArrayVec;
 use std::collections::HashSet;
+use std::io::Write;
+use std::sync::Arc;
+use std::thread;
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 mod history;
-mod node;
-mod tree;
+pub mod node;
+pub mod tree;
 
 pub const MAX_DEPTH: i32 = 255;
 
@@ -33,139 +39,121 @@ struct RootMove {
     d: f32,
 }
 
-pub struct Searcher {
-    options: TeiOptions,
-    tree: Tree,
+#[derive(Clone, Debug)]
+pub struct SearchContext {
+    max_depth: i32,
     root_pos: Position,
-    pos: Position,
-    key_history: Vec<u64>,
-    root_key_history_len: usize,
-    iters: usize,
-    selection: Vec<NodeIndex>,
+    root_moves: Arc<Vec<Move>>,
+    key_history: Arc<Vec<u64>>,
 }
 
-impl Searcher {
-    #[must_use]
-    pub fn new(tree_size_mib: usize) -> Self {
+impl SearchContext {
+    fn new(max_depth: i32, root_pos: Position, root_moves: Arc<Vec<Move>>, key_history: Arc<Vec<u64>>) -> Self {
         Self {
-            options: Default::default(),
-            tree: Tree::new(tree_size_mib),
-            root_pos: Position::startpos(),
-            pos: Position::startpos(),
-            key_history: Vec::with_capacity(1024),
-            root_key_history_len: 0,
-            iters: 0,
-            selection: Vec::with_capacity(MAX_DEPTH as usize),
+            max_depth,
+            root_pos,
+            root_moves,
+            key_history,
+        }
+    }
+}
+
+fn run_search(shared: Arc<SharedContext>, ctx: &SearchContext, thread: &mut ThreadData) {
+    const MAX_REPORT_INTERVAL: usize = 32768;
+
+    assert!(thread.shared.is_none());
+    thread.shared = Some(shared);
+
+    let counter = thread.shared().get_counter();
+    let options = thread.shared().options;
+
+    thread.root_pos = ctx.root_pos;
+    thread.root_key_history_len = ctx.key_history.len();
+
+    thread.key_history.clear();
+    thread.key_history.reserve(ctx.key_history.len() + MAX_DEPTH as usize);
+    thread.key_history.extend_from_slice(&ctx.key_history);
+
+    thread.tree.init(&options, &ctx.root_pos, &ctx.root_moves);
+
+    let mut depth_total = 0;
+    let mut depth_max = 0;
+
+    let mut average_depth = 0;
+
+    let mut last_report_iter = 0;
+
+    loop {
+        let iter_idx = thread.nodes();
+
+        thread.reset_selection();
+
+        let leaf = thread.select_expand();
+
+        assert!(!leaf.is_root());
+        assert_eq!(leaf.half(), thread.tree.active_half());
+
+        let selection_depth = thread.selection.len() - 1;
+
+        let (u, d) = thread.simulate(leaf);
+        thread.backprop(u, d);
+
+        thread.inc_nodes();
+
+        let iters = iter_idx + 1;
+
+        depth_total += selection_depth;
+        depth_max = depth_max.max(selection_depth as i32);
+
+        let new_average_depth = (depth_total as f64 / iters as f64).round() as i32;
+        let should_report_depth = new_average_depth > average_depth;
+
+        average_depth = average_depth.max(new_average_depth);
+
+        if thread.tree.root().is_terminal() {
+            break;
+        }
+
+        if thread.tree.root().visits == u32::MAX {
+            println!("info string Max root visits reached");
+            break;
+        }
+
+        if thread.shared().has_stopped() || average_depth >= ctx.max_depth || thread.check_limits() {
+            break;
+        }
+
+        if !options.silent
+            && !options.minimal
+            && (should_report_depth || (iter_idx - last_report_iter).is_multiple_of(MAX_REPORT_INTERVAL))
+        {
+            thread.report(iters, average_depth, depth_max);
+            last_report_iter = iter_idx;
         }
     }
 
-    pub fn set_tree_size(&mut self, size_mib: usize) {
-        self.tree.set_size(size_mib);
+    if thread.selection.capacity() > MAX_DEPTH as usize {
+        thread.selection.shrink_to_fit();
+        thread.selection.reserve(MAX_DEPTH as usize);
     }
 
-    #[must_use]
-    pub fn total_nodes(&self) -> usize {
-        self.iters
+    if thread.is_main_thread() {
+        counter.unregister_and_wait();
+        counter.complete_search(|| {
+            if !thread.shared().options.silent {
+                thread.final_report(thread.nodes(), average_depth, depth_max);
+            }
+            thread.shared = None;
+        });
+    } else {
+        thread.shared = None;
+        counter.unregister_thread();
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn start_search(
-        &mut self,
-        root_pos: &Position,
-        new_key_history: &[u64],
-        start_time: Instant,
-        limits: Limits,
-        max_depth: i32,
-        moves_to_search: &[Move],
-        moves_to_exclude: &HashSet<Move>,
-        options: &TeiOptions,
-    ) {
-        const MAX_REPORT_INTERVAL: usize = 32768;
-
-        self.root_pos = *root_pos;
-        self.root_key_history_len = new_key_history.len();
-
-        self.options = *options;
-
-        self.key_history.clear();
-        self.key_history.reserve(new_key_history.len() + MAX_DEPTH as usize);
-        self.key_history.extend_from_slice(new_key_history);
-
-        self.tree.init(options, root_pos, moves_to_search, moves_to_exclude);
-
-        self.iters = 0;
-
-        let mut depth_total = 0;
-        let mut depth_max = 0;
-
-        let mut average_depth = 0;
-
-        let mut last_report_iter = 0;
-
-        loop {
-            let iter_idx = self.iters;
-
-            self.reset_selection();
-
-            let leaf = self.select_expand();
-
-            assert!(!leaf.is_root());
-            assert_eq!(leaf.half(), self.tree.active_half());
-
-            let selection_depth = self.selection.len() - 1;
-
-            let (u, d) = self.simulate(leaf);
-            self.backprop(u, d);
-
-            self.iters += 1;
-
-            depth_total += selection_depth;
-            depth_max = depth_max.max(selection_depth as i32);
-
-            let new_average_depth = (depth_total as f64 / self.iters as f64).round() as i32;
-            let should_report_depth = new_average_depth > average_depth;
-
-            average_depth = average_depth.max(new_average_depth);
-
-            if self.tree.root().is_terminal() {
-                break;
-            }
-
-            if self.tree.root().visits == u32::MAX {
-                println!("info string Max root visits reached");
-                break;
-            }
-
-            if average_depth >= max_depth || self.check_limits(&limits) {
-                break;
-            }
-
-            if !options.silent
-                && !options.minimal
-                && (should_report_depth || (iter_idx - last_report_iter).is_multiple_of(MAX_REPORT_INTERVAL))
-            {
-                self.report(start_time, self.iters, average_depth, depth_max);
-                last_report_iter = iter_idx;
-            }
-        }
-
-        if self.selection.capacity() > MAX_DEPTH as usize {
-            self.selection.shrink_to_fit();
-            self.selection.reserve(MAX_DEPTH as usize);
-        }
-
-        if !options.silent {
-            self.final_report(start_time, self.iters, average_depth, depth_max);
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.tree.reset();
-        self.tree.clear_history();
-    }
-
-    fn check_limits(&self, limits: &Limits) -> bool {
-        if self.iters.is_multiple_of(SOFT_CHECK_INTERVAL) {
+impl ThreadData {
+    fn check_limits(&self) -> bool {
+        if self.nodes().is_multiple_of(SOFT_CHECK_INTERVAL) {
             let mut highest_score = f32::NEG_INFINITY;
             let mut best_child_visits = 0;
             let mut total_visits = 0;
@@ -182,20 +170,22 @@ impl Searcher {
                 }
             }
 
-            if limits.should_stop_soft(self.iters, best_child_visits, total_visits) {
+            if self.check_stop_soft(best_child_visits, total_visits) {
                 return true;
             }
-        } else if limits.should_stop_hard(self.iters) {
+        } else if self.check_stop_hard() {
             return true;
         }
 
         false
     }
 
-    fn final_report(&self, start_time: Instant, iters: usize, depth: i32, seldepth: i32) {
-        let root_moves = self.report(start_time, iters, depth, seldepth);
+    fn final_report(&self, iters: usize, depth: i32, seldepth: i32) {
+        let root_moves = self.report(iters, depth, seldepth);
 
-        if self.options.report_root_stats && !self.options.silent && !self.options.minimal {
+        let options = &self.shared().options;
+
+        if options.report_root_stats && !options.silent && !options.minimal {
             println!();
 
             let root = self.tree.root();
@@ -258,11 +248,13 @@ impl Searcher {
         println!("bestmove {}", root_moves[0].pv[0]);
     }
 
-    fn report(&self, start_time: Instant, iters: usize, depth: i32, seldepth: i32) -> Vec<RootMove> {
+    fn report(&self, iters: usize, depth: i32, seldepth: i32) -> Vec<RootMove> {
+        let options = &self.shared().options;
+
         let mut pvs = Vec::new();
         self.gather_pvs(&mut pvs);
 
-        let time = start_time.elapsed().as_secs_f64();
+        let time = self.shared().elapsed();
         let hashfull = self.tree.filled_permille();
 
         for (pv_idx, root_move) in pvs.iter().enumerate() {
@@ -283,39 +275,43 @@ impl Searcher {
                 l = 1000 - w;
             }
 
-            let multipv = match self.options.multipv > 1 {
+            let multipv = match options.multipv > 1 {
                 true => format!(" multipv {}", pv_idx + 1),
                 false => "".to_string(),
             };
 
             let score = match root_move.state {
-                Some(GameState::Loss(plies)) if self.options.mate_scores => format!("mate {}", (plies + 2) / 2),
-                Some(GameState::Win(plies)) if self.options.mate_scores => format!("mate {}", -(plies + 1) / 2),
-                Some(GameState::Loss(plies)) if !self.options.mate_scores => format!("cp {}", 30000 - plies),
-                Some(GameState::Win(plies)) if !self.options.mate_scores => format!("cp {}", -30000 + plies),
+                Some(GameState::Loss(plies)) if options.mate_scores => format!("mate {}", (plies + 2) / 2),
+                Some(GameState::Win(plies)) if options.mate_scores => format!("mate {}", -(plies + 1) / 2),
+                Some(GameState::Loss(plies)) if !options.mate_scores => format!("cp {}", 30000 - plies),
+                Some(GameState::Win(plies)) if !options.mate_scores => format!("cp {}", -30000 + plies),
                 _ => format!("cp {}", mu),
             };
 
-            print!(
+            let mut out = std::io::stdout().lock();
+
+            write!(
+                out,
                 "info{multipv} depth {depth} seldepth {seldepth} time {} nodes {} nps {} score {score} wdl {w} {d} {l} hashfull {} pv",
                 (time * 1000.0) as usize,
                 iters,
                 (iters as f64 / time) as usize,
                 hashfull
-            );
+            )
+            .unwrap();
 
             for &mv in root_move.pv.iter() {
-                print!(" {}", mv);
+                write!(out, " {}", mv).unwrap();
             }
 
-            println!();
+            writeln!(out).unwrap();
         }
 
         pvs
     }
 
     fn gather_pvs(&self, dst: &mut Vec<RootMove>) {
-        let count = self.options.multipv.min(self.tree.root().child_count as usize);
+        let count = self.shared().options.multipv.min(self.tree.root().child_count as usize);
         dst.reserve(count);
 
         let mut excluded = MoveList::new();
@@ -538,8 +534,157 @@ impl Searcher {
     }
 }
 
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
+enum ThreadCommand {
+    Ping,
+    StartSearch(Arc<SharedContext>, SearchContext),
+    Clear,
+    SetTreeSize(usize),
+    Quit,
+}
+
+pub struct Searcher {
+    shared_ctx: Arc<SharedContext>,
+    threads: Vec<JoinHandle<()>>,
+    sender: Sender<ThreadCommand>,
+}
+
+impl Searcher {
+    #[must_use]
+    pub fn new(tree_size_mib: usize) -> Self {
+        let shared_ctx = Arc::new(SharedContext::new());
+
+        let (mut sender, mut receiver) = channel(1);
+
+        let thread = thread::spawn({
+            let receiver = receiver.next().unwrap();
+            move || {
+                if std::panic::catch_unwind(move || {
+                    Self::run_thread(0, receiver, tree_size_mib);
+                })
+                .is_err()
+                {
+                    std::process::exit(-1);
+                }
+            }
+        });
+
+        sender.send(ThreadCommand::Ping);
+
+        Self {
+            shared_ctx,
+            threads: vec![thread],
+            sender,
+        }
+    }
+
+    fn run_thread(id: u32, mut receiver: Receiver<ThreadCommand>, tree_size_mib: usize) {
+        let mut data = ThreadData::new(id, tree_size_mib);
+
+        loop {
+            match receiver.recv(|cmd| cmd.clone()) {
+                ThreadCommand::Ping => {}
+                ThreadCommand::StartSearch(shared, ctx) => run_search(shared, &ctx, &mut data),
+                ThreadCommand::Clear => {
+                    data.tree.reset();
+                    data.tree.clear_history();
+                }
+                ThreadCommand::SetTreeSize(size_mib) => data.tree.set_size(size_mib),
+                ThreadCommand::Quit => break,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_search(
+        &mut self,
+        pos: &Position,
+        new_key_history: &[u64],
+        start_time: Instant,
+        limits: Limits,
+        max_depth: i32,
+        moves_to_search: &[Move],
+        moves_to_exclude: &HashSet<Move>,
+        options: &TeiOptions,
+    ) {
+        let mut root_moves = MoveList::new();
+        get_root_moves(&mut root_moves, pos, moves_to_search, moves_to_exclude);
+
+        if root_moves.is_empty() {
+            eprintln!("Warning: No moves to search");
+            return;
+        }
+
+        let threads = self.threads.len() as u32;
+        self.modify_shared_ctx(|ctx| {
+            ctx.init_search(options, start_time, limits, threads);
+        });
+
+        let ctx = SearchContext::new(
+            max_depth,
+            *pos,
+            Arc::new(root_moves.to_vec()),
+            Arc::new(new_key_history.to_vec()),
+        );
+
+        self.sender
+            .send(ThreadCommand::StartSearch(self.shared_ctx.clone(), ctx));
+    }
+
+    pub fn stop(&mut self) {
+        self.shared_ctx.stop();
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.shared_ctx.is_searching()
+    }
+
+    pub fn wait(&self) {
+        self.shared_ctx.get_counter().wait();
+    }
+
+    #[must_use]
+    pub fn total_nodes(&self) -> usize {
+        self.shared_ctx.total_nodes()
+    }
+
+    fn kill_threads(&mut self) {
+        self.stop();
+        if !self.threads.is_empty() {
+            self.sender.send(ThreadCommand::Quit);
+            self.threads.drain(..).for_each(|thread| thread.join().unwrap());
+        }
+    }
+
+    fn modify_shared_ctx<F>(&mut self, func: F)
+    where
+        F: Fn(&mut SharedContext),
+    {
+        debug_assert!(!self.is_searching());
+        let ctx =
+            Arc::get_mut(&mut self.shared_ctx).expect("shared search context still referenced by a search thread");
+        func(ctx);
+    }
+
+    pub fn reset(&mut self) {
+        self.sender.send(ThreadCommand::Clear);
+    }
+
+    pub fn set_tree_size(&mut self, size_mib: usize) {
+        self.sender.send(ThreadCommand::SetTreeSize(size_mib));
+        self.sender.send(ThreadCommand::Ping);
+    }
+}
+
+impl Drop for Searcher {
+    fn drop(&mut self) {
+        self.kill_threads();
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum GameState {
+pub enum GameState {
     Win(i16),
     Draw,
     Loss(i16),
