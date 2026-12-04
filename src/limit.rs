@@ -40,7 +40,7 @@ impl TimeManager {
         let mut scale = 1.0;
 
         let best_child_visits_fraction = best_child_visits as f64 / total_visits as f64;
-        scale *= (1.3 - 0.4 * best_child_visits_fraction).max(0.5);
+        scale *= (1.5 - 0.5 * best_child_visits_fraction).max(0.5);
 
         time >= self.opt_time * scale
     }
