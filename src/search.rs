@@ -326,7 +326,7 @@ impl Searcher {
             let mut node = self.tree.root();
             loop {
                 let mut best_child_idx = self.tree.root_idx();
-                let mut best_child_q = f32::NEG_INFINITY;
+                let mut best_child_score = f32::NEG_INFINITY;
 
                 for child_idx in node.children() {
                     let child = self.tree.node(child_idx);
@@ -341,9 +341,11 @@ impl Searcher {
                         _ => 1.0 - child.q(),
                     };
 
-                    if q > best_child_q {
+                    let score = (child.visits as f32).ln() + q * 8.0;
+
+                    if score > best_child_score {
                         best_child_idx = child_idx;
-                        best_child_q = q;
+                        best_child_score = score;
                     }
                 }
 
