@@ -32,7 +32,14 @@ impl TimeManager {
         Self { max_time, opt_time }
     }
 
-    fn should_stop_soft(&self, _nodes: usize, time: f64, best_child_visits: usize, total_visits: usize) -> bool {
+    fn should_stop_soft(
+        &self,
+        _nodes: usize,
+        time: f64,
+        best_child_visits: usize,
+        total_visits: usize,
+        score_gap: f32,
+    ) -> bool {
         if time >= self.max_time {
             return true;
         }
@@ -41,6 +48,7 @@ impl TimeManager {
 
         let best_child_visits_fraction = best_child_visits as f64 / total_visits as f64;
         scale *= (1.5 - 0.5 * best_child_visits_fraction).max(0.5);
+        scale *= (1.1 - 4.0 * score_gap as f64).max(0.5);
 
         time >= self.opt_time * scale
     }
@@ -99,7 +107,13 @@ impl Limits {
     }
 
     #[must_use]
-    pub fn should_stop_soft(&self, nodes: usize, best_child_visits: usize, total_visits: usize) -> bool {
+    pub fn should_stop_soft(
+        &self,
+        nodes: usize,
+        best_child_visits: usize,
+        total_visits: usize,
+        score_gap: f32,
+    ) -> bool {
         if let Some(max_nodes) = self.nodes
             && nodes >= max_nodes
         {
@@ -115,7 +129,7 @@ impl Limits {
         }
 
         if let Some(time_manager) = self.time_manager
-            && time_manager.should_stop_soft(nodes, time, best_child_visits, total_visits)
+            && time_manager.should_stop_soft(nodes, time, best_child_visits, total_visits, score_gap)
         {
             return true;
         }

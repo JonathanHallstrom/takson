@@ -167,6 +167,7 @@ impl Searcher {
     fn check_limits(&self, limits: &Limits) -> bool {
         if self.iters.is_multiple_of(SOFT_CHECK_INTERVAL) {
             let mut highest_score = f32::NEG_INFINITY;
+            let mut second_highest_score = f32::NEG_INFINITY;
             let mut best_child_visits = 0;
             let mut total_visits = 0;
 
@@ -176,13 +177,21 @@ impl Searcher {
                     total_visits += node.visits as usize;
                     let score = 1.0 - node.q();
                     if score > highest_score {
+                        second_highest_score = highest_score;
                         highest_score = score;
                         best_child_visits = node.visits as usize;
+                    } else if score > second_highest_score {
+                        second_highest_score = score;
                     }
                 }
             }
 
-            if limits.should_stop_soft(self.iters, best_child_visits, total_visits) {
+            if limits.should_stop_soft(
+                self.iters,
+                best_child_visits,
+                total_visits,
+                highest_score - second_highest_score,
+            ) {
                 return true;
             }
         } else if limits.should_stop_hard(self.iters) {
